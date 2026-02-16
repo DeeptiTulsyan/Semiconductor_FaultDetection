@@ -1,11 +1,10 @@
 # ============================================================
-# DOMAIN-ADAPTIVE WAFER MAP DEFECT CLASSIFICATION (FULL EXPERIMENT PIPELINE)
+# COMPLETE DOMAIN-ADAPTIVE WAFER MAP CLASSIFICATION PIPELINE
 # ============================================================
 
 # -------------------------
 # 1. IMPORT LIBRARIES
 # -------------------------
-
 import os
 import numpy as np
 from PIL import Image
@@ -13,11 +12,11 @@ import cv2
 import tensorflow as tf
 from tensorflow.keras import layers, models
 from sklearn.model_selection import train_test_split
+import matplotlib.pyplot as plt
 
 # -------------------------
 # 2. LOAD DATASET
 # -------------------------
-
 dataset_path = "C:\\Users\\ASUS\\Documents\\semiconductor_faultDetecttion\\archive\\WM811k_Dataset"
 
 classes = os.listdir(dataset_path)
@@ -35,7 +34,6 @@ for label, class_name in enumerate(classes):
 
 X = np.array(images) / 255.0
 y = np.array(labels)
-
 X = X.reshape(-1, 64, 64, 1)
 
 print("Dataset shape:", X.shape)
@@ -43,14 +41,49 @@ print("Dataset shape:", X.shape)
 # -------------------------
 # 3. SOURCE–TARGET SPLIT
 # -------------------------
-
 X_source, X_target_base, y_source, y_target_base = train_test_split(
     X, y, test_size=0.3, random_state=42, stratify=y
 )
 
+# ============================================================
+# 4. BASELINE CNN (Functional Model for Grad-CAM Stability)
+# ============================================================
+
+def build_baseline_cnn():
+    inputs = tf.keras.Input(shape=(64,64,1))
+    x = layers.Conv2D(32, 3, activation='relu', name="conv1")(inputs)
+    x = layers.MaxPooling2D()(x)
+    x = layers.Conv2D(64, 3, activation='relu', name="conv2")(x)
+    x = layers.MaxPooling2D()(x)
+    x = layers.Flatten()(x)
+    x = layers.Dense(128, activation='relu')(x)
+    outputs = layers.Dense(9, activation='softmax')(x)
+    return tf.keras.Model(inputs, outputs)
+
+baseline_model = build_baseline_cnn()
+baseline_model.compile(
+    optimizer='adam',
+    loss='sparse_categorical_crossentropy',
+    metrics=['accuracy']
+)
+
 # -------------------------
-# 4. DOMAIN SHIFT (TARGET DOMAIN)
+# 5. TRAIN BASELINE
 # -------------------------
+baseline_model.fit(
+    X_source, y_source,
+    epochs=10,
+    batch_size=32,
+    validation_split=0.2,
+    verbose=1
+)
+
+source_loss, source_acc = baseline_model.evaluate(X_source, y_source)
+print("\nSource Accuracy (Baseline):", source_acc)
+
+# ============================================================
+# 6. CREATE DOMAIN SHIFT
+# ============================================================
 
 def create_domain_shift(images):
     shifted = []
@@ -67,161 +100,175 @@ def create_domain_shift(images):
 X_target = create_domain_shift(X_target_base)
 y_target = y_target_base
 
-# -------------------------
-# 5. FEATURE EXTRACTOR (WITH OPTIONAL BATCH NORM)
-# -------------------------
+target_loss_before, target_acc_before = baseline_model.evaluate(X_target, y_target)
+print("Target Accuracy BEFORE Domain Adaptation:", target_acc_before)
 
-def build_feature_extractor(use_batchnorm=False):
-    layers_list = [
-        layers.Conv2D(32, 3, activation='relu', input_shape=(64,64,1))
-    ]
-    if use_batchnorm:
-        layers_list.append(layers.BatchNormalization())
-    layers_list.append(layers.MaxPooling2D())
+# ============================================================
+# DOMAIN ADAPTATION USING MMD
+# ============================================================
 
-    layers_list.append(layers.Conv2D(64, 3, activation='relu'))
-    if use_batchnorm:
-        layers_list.append(layers.BatchNormalization())
-    layers_list.append(layers.MaxPooling2D())
-
-    layers_list.append(layers.Flatten())
-    return models.Sequential(layers_list)
-
-# -------------------------
-# 6. CLASSIFIER
-# -------------------------
+def build_feature_extractor():
+    inputs = tf.keras.Input(shape=(64,64,1))
+    x = layers.Conv2D(32, 3, activation='relu', name="conv1_da")(inputs)
+    x = layers.MaxPooling2D()(x)
+    x = layers.Conv2D(64, 3, activation='relu', name="conv2_da")(x)
+    x = layers.MaxPooling2D()(x)
+    x = layers.Flatten()(x)
+    return tf.keras.Model(inputs, x)
 
 def build_classifier():
-    return models.Sequential([
-        layers.Dense(128, activation='relu'),
-        layers.Dense(9, activation='softmax')
-    ])
-
-# -------------------------
-# 7. MMD LOSS
-# -------------------------
+    inputs = tf.keras.Input(shape=(12544,))
+    x = layers.Dense(128, activation='relu')(inputs)
+    outputs = layers.Dense(9, activation='softmax')(x)
+    return tf.keras.Model(inputs, outputs)
 
 def compute_mmd(fs, ft):
-    return tf.reduce_sum(tf.square(tf.reduce_mean(fs, axis=0) - tf.reduce_mean(ft, axis=0)))
+    return tf.reduce_sum(
+        tf.square(tf.reduce_mean(fs, axis=0) - tf.reduce_mean(ft, axis=0))
+    )
 
-# -------------------------
-# 8. DATASETS
-# -------------------------
+feature_extractor = build_feature_extractor()
+classifier = build_classifier()
+
+optimizer = tf.keras.optimizers.Adam()
+loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
 
 batch_size = 32
+epochs = 20
+lambda_mmd = 0.3
+
 source_ds = tf.data.Dataset.from_tensor_slices((X_source, y_source)).shuffle(500).batch(batch_size)
 target_ds = tf.data.Dataset.from_tensor_slices(X_target).shuffle(500).batch(batch_size)
 
-# ============================================================
-# EXPERIMENT 1: LAMBDA TUNING
-# ============================================================
-
-lambda_values = [0.1, 0.3, 0.5, 1.0]
-best_acc = 0
-best_config = None
-
-for lambda_mmd in lambda_values:
-    print(f"\n🔬 Experiment 1 — lambda = {lambda_mmd}")
-
-    feature_extractor = build_feature_extractor(use_batchnorm=False)
-    classifier = build_classifier()
-
-    optimizer = tf.keras.optimizers.Adam()
-    loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-
-    for epoch in range(10):
-        for (xs, ys), xt in zip(source_ds, target_ds):
-            with tf.GradientTape() as tape:
-                fs = feature_extractor(xs, training=True)
-                ft = feature_extractor(xt, training=True)
-                preds = classifier(fs, training=True)
-                loss = loss_fn(ys, preds) + lambda_mmd * compute_mmd(fs, ft)
-
-            vars = feature_extractor.trainable_variables + classifier.trainable_variables
-            grads = tape.gradient(loss, vars)
-            optimizer.apply_gradients(zip(grads, vars))
-
-    preds = classifier(feature_extractor(X_target, training=False))
-    acc = np.mean(tf.argmax(preds, axis=1).numpy() == y_target)
-    print("Target Accuracy:", acc)
-
-    if acc > best_acc:
-        best_acc = acc
-        best_config = ("Lambda tuning", lambda_mmd, 10, False)
-
-# ============================================================
-# EXPERIMENT 2: MORE EPOCHS
-# ============================================================
-
-print("\n🔬 Experiment 2 — Increased epochs")
-
-lambda_mmd = best_config[1]
-
-feature_extractor = build_feature_extractor(use_batchnorm=False)
-classifier = build_classifier()
-
-optimizer = tf.keras.optimizers.Adam()
-loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-
-for epoch in range(20):
+for epoch in range(epochs):
     for (xs, ys), xt in zip(source_ds, target_ds):
         with tf.GradientTape() as tape:
             fs = feature_extractor(xs, training=True)
             ft = feature_extractor(xt, training=True)
             preds = classifier(fs, training=True)
-            loss = loss_fn(ys, preds) + lambda_mmd * compute_mmd(fs, ft)
+            cls_loss = loss_fn(ys, preds)
+            mmd_loss = compute_mmd(fs, ft)
+            total_loss = cls_loss + lambda_mmd * mmd_loss
 
         vars = feature_extractor.trainable_variables + classifier.trainable_variables
-        grads = tape.gradient(loss, vars)
+        grads = tape.gradient(total_loss, vars)
         optimizer.apply_gradients(zip(grads, vars))
 
-preds = classifier(feature_extractor(X_target, training=False))
-acc_epochs = np.mean(tf.argmax(preds, axis=1).numpy() == y_target)
-print("Target Accuracy:", acc_epochs)
+    print(f"Epoch {epoch+1}/{epochs}")
 
-if acc_epochs > best_acc:
-    best_acc = acc_epochs
-    best_config = ("More epochs", lambda_mmd, 20, False)
+features_target = feature_extractor(X_target, training=False)
+preds_target = classifier(features_target, training=False)
+pred_labels = tf.argmax(preds_target, axis=1)
 
-# ============================================================
-# EXPERIMENT 3: BATCH NORMALIZATION
-# ============================================================
+target_acc_after = np.mean(pred_labels.numpy() == y_target)
+print("\nTarget Accuracy AFTER Domain Adaptation:", target_acc_after)
 
-print("\n🔬 Experiment 3 — Batch Normalization")
 
-feature_extractor = build_feature_extractor(use_batchnorm=True)
-classifier = build_classifier()
 
-optimizer = tf.keras.optimizers.Adam()
-loss_fn = tf.keras.losses.SparseCategoricalCrossentropy()
-
-for epoch in range(20):
-    for (xs, ys), xt in zip(source_ds, target_ds):
-        with tf.GradientTape() as tape:
-            fs = feature_extractor(xs, training=True)
-            ft = feature_extractor(xt, training=True)
-            preds = classifier(fs, training=True)
-            loss = loss_fn(ys, preds) + lambda_mmd * compute_mmd(fs, ft)
-
-        vars = feature_extractor.trainable_variables + classifier.trainable_variables
-        grads = tape.gradient(loss, vars)
-        optimizer.apply_gradients(zip(grads, vars))
-
-preds = classifier(feature_extractor(X_target, training=False))
-acc_bn = np.mean(tf.argmax(preds, axis=1).numpy() == y_target)
-print("Target Accuracy:", acc_bn)
-
-if acc_bn > best_acc:
-    best_acc = acc_bn
-    best_config = ("BatchNorm", lambda_mmd, 20, True)
 
 # ============================================================
-# FINAL RESULT
+# CORRECT GRAD-CAM FOR BOTH BASELINE AND DOMAIN ADAPTED MODEL
 # ============================================================
 
-print("\n✅ BEST CONFIGURATION FOUND:")
-print("Method:", best_config[0])
-print("Lambda:", best_config[1])
-print("Epochs:", best_config[2])
-print("BatchNorm:", best_config[3])
-print("Best Target Accuracy:", best_acc)
+def make_gradcam_heatmap_da(img_array, feature_extractor, classifier, last_conv_layer_name):
+    
+    # Get last conv layer from feature extractor
+    last_conv_layer = feature_extractor.get_layer(last_conv_layer_name)
+    
+    # Create model that outputs:
+    # 1. Conv layer output
+    # 2. Final predictions
+    grad_model = tf.keras.models.Model(
+        inputs=feature_extractor.input,
+        outputs=[last_conv_layer.output, classifier(feature_extractor.output)]
+    )
+
+    with tf.GradientTape() as tape:
+        conv_outputs, predictions = grad_model(img_array)
+        predicted_class = tf.argmax(predictions[0])
+        loss = predictions[:, predicted_class]
+
+    grads = tape.gradient(loss, conv_outputs)
+
+    pooled_grads = tf.reduce_mean(grads, axis=(0,1,2))
+    conv_outputs = conv_outputs[0]
+
+    heatmap = conv_outputs @ pooled_grads[..., tf.newaxis]
+    heatmap = tf.squeeze(heatmap)
+
+    heatmap = tf.maximum(heatmap, 0)
+    heatmap /= tf.reduce_max(heatmap) + 1e-8
+
+    return heatmap.numpy()
+
+
+# ------------------------------------------------------------
+# SAMPLE IMAGE
+# ------------------------------------------------------------
+sample_image = X_target[0]
+sample_input = np.expand_dims(sample_image, axis=0)
+
+# ------------------------------------------------------------
+# BASELINE GRAD-CAM
+# ------------------------------------------------------------
+def make_gradcam_heatmap_baseline(img_array, model, last_conv_layer_name):
+
+    grad_model = tf.keras.models.Model(
+        inputs=model.input,
+        outputs=[model.get_layer(last_conv_layer_name).output, model.output]
+    )
+
+    with tf.GradientTape() as tape:
+        conv_outputs, predictions = grad_model(img_array)
+        predicted_class = tf.argmax(predictions[0])
+        loss = predictions[:, predicted_class]
+
+    grads = tape.gradient(loss, conv_outputs)
+    pooled_grads = tf.reduce_mean(grads, axis=(0,1,2))
+
+    conv_outputs = conv_outputs[0]
+    heatmap = conv_outputs @ pooled_grads[..., tf.newaxis]
+    heatmap = tf.squeeze(heatmap)
+
+    heatmap = tf.maximum(heatmap, 0)
+    heatmap /= tf.reduce_max(heatmap) + 1e-8
+
+    return heatmap.numpy()
+
+
+# Baseline heatmap
+heatmap_base = make_gradcam_heatmap_baseline(
+    sample_input,
+    baseline_model,
+    last_conv_layer_name="conv2"
+)
+
+plt.imshow(sample_image.squeeze(), cmap='gray')
+plt.imshow(heatmap_base, cmap='jet', alpha=0.4)
+plt.title("Grad-CAM (Baseline CNN)")
+plt.axis('off')
+plt.show()
+
+
+# ------------------------------------------------------------
+# DOMAIN ADAPTED GRAD-CAM
+# ------------------------------------------------------------
+heatmap_da = make_gradcam_heatmap_da(
+    sample_input,
+    feature_extractor,
+    classifier,
+    last_conv_layer_name="conv2_da"
+)
+
+plt.imshow(sample_image.squeeze(), cmap='gray')
+plt.imshow(heatmap_da, cmap='jet', alpha=0.4)
+plt.title("Grad-CAM (After Domain Adaptation)")
+plt.axis('off')
+plt.show()
+
+pred_base = baseline_model.predict(sample_input)
+print("Baseline prediction:", classes[np.argmax(pred_base)])
+
+features = feature_extractor(sample_input)
+pred_da = classifier(features)
+print("Adapted prediction:", classes[np.argmax(pred_da)])
